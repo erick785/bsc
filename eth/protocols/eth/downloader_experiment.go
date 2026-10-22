@@ -16,29 +16,22 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 )
 
-// The downloader experiment is intentionally configured through process-local
-// environment variables instead of public CLI/config fields. This keeps the
-// production protocol path unchanged unless an explicitly gated local test
-// process is launched.
+// The downloader experiment is configured through process-local environment
+// variables instead of public CLI/config fields. The normal protocol path is
+// unchanged unless the experiment is explicitly enabled.
 const (
 	downloaderExperimentEnabledEnv     = "BSC_DOWNLOADER_EXPERIMENT_ENABLED"
-	downloaderExperimentAckEnv         = "BSC_DOWNLOADER_EXPERIMENT_LOCAL_ONLY_ACK"
 	downloaderExperimentNetworkIDEnv   = "BSC_DOWNLOADER_EXPERIMENT_NETWORK_ID"
 	downloaderExperimentVictimsEnv     = "BSC_DOWNLOADER_EXPERIMENT_VICTIM_IDS"
 	downloaderExperimentTDOffsetEnv    = "BSC_DOWNLOADER_EXPERIMENT_TD_OFFSET"
-	downloaderExperimentModeEnv        = "BSC_DOWNLOADER_EXPERIMENT_MODE"
 	downloaderExperimentAfterEnv       = "BSC_DOWNLOADER_EXPERIMENT_AFTER_REQUESTS"
 	downloaderExperimentMaxTriggersEnv = "BSC_DOWNLOADER_EXPERIMENT_MAX_TRIGGERS"
-	downloaderExperimentAckValue       = "LOCAL_TEST_ONLY"
-	downloaderExperimentSilentHeaders  = "silent-header"
 )
 
 type downloaderExperimentConfig struct {
-	enabled       bool
 	networkID     uint64
 	victims       map[string]struct{}
 	tdOffset      *big.Int
-	mode          string
 	afterRequests uint64
 	maxTriggers   uint64
 
@@ -57,37 +50,33 @@ func getDownloaderExperimentConfig() *downloaderExperimentConfig {
 		cfg, err := loadDownloaderExperimentConfig(os.Getenv)
 		if err != nil {
 			log.Error("Downloader experiment configuration rejected; experiment disabled", "err", err)
-			downloaderExperimentCfg = &downloaderExperimentConfig{}
+			return
+		}
+		if cfg == nil {
 			return
 		}
 		downloaderExperimentCfg = cfg
-		if cfg.enabled {
-			log.Warn("Downloader local experiment enabled",
-				"network", cfg.networkID,
-				"victims", len(cfg.victims),
-				"tdOffset", cfg.tdOffset,
-				"mode", cfg.mode,
-				"afterRequests", cfg.afterRequests,
-				"maxTriggers", cfg.maxTriggers,
-			)
-		}
+		log.Warn("Downloader local experiment enabled",
+			"network", cfg.networkID,
+			"victims", len(cfg.victims),
+			"tdOffset", cfg.tdOffset,
+			"afterRequests", cfg.afterRequests,
+			"maxTriggers", cfg.maxTriggers,
+		)
 	})
 	return downloaderExperimentCfg
 }
 
 func loadDownloaderExperimentConfig(getenv func(string) string) (*downloaderExperimentConfig, error) {
 	cfg := &downloaderExperimentConfig{}
-	enabled, err := strconv.ParseBool(strings.TrimSpace(getenv(downloaderExperimentEnabledEnv)))
-	if err != nil && strings.TrimSpace(getenv(downloaderExperimentEnabledEnv)) != "" {
+	enabledValue := strings.TrimSpace(getenv(downloaderExperimentEnabledEnv))
+	enabled, err := strconv.ParseBool(enabledValue)
+	if err != nil && enabledValue != "" {
 		return nil, fmt.Errorf("invalid %s: %w", downloaderExperimentEnabledEnv, err)
 	}
 	if !enabled {
-		return cfg, nil
+		return nil, nil
 	}
-	if getenv(downloaderExperimentAckEnv) != downloaderExperimentAckValue {
-		return nil, fmt.Errorf("%s must equal %q", downloaderExperimentAckEnv, downloaderExperimentAckValue)
-	}
-	cfg.enabled = true
 
 	networkID, err := strconv.ParseUint(strings.TrimSpace(getenv(downloaderExperimentNetworkIDEnv)), 10, 64)
 	if err != nil || networkID == 0 {
@@ -114,13 +103,6 @@ func loadDownloaderExperimentConfig(getenv func(string) string) (*downloaderExpe
 		return nil, fmt.Errorf("%s must be a positive decimal integer", downloaderExperimentTDOffsetEnv)
 	}
 
-	cfg.mode = strings.TrimSpace(getenv(downloaderExperimentModeEnv))
-	if cfg.mode == "" {
-		cfg.mode = downloaderExperimentSilentHeaders
-	}
-	if cfg.mode != downloaderExperimentSilentHeaders {
-		return nil, fmt.Errorf("unsupported %s %q", downloaderExperimentModeEnv, cfg.mode)
-	}
 	if cfg.afterRequests, err = parseOptionalExperimentUint(getenv(downloaderExperimentAfterEnv)); err != nil {
 		return nil, fmt.Errorf("invalid %s: %w", downloaderExperimentAfterEnv, err)
 	}
@@ -152,7 +134,7 @@ func normalizeExperimentPeerID(raw string) string {
 }
 
 func (cfg *downloaderExperimentConfig) targets(peer *Peer) bool {
-	if cfg == nil || !cfg.enabled || peer == nil {
+	if cfg == nil || peer == nil {
 		return false
 	}
 	_, ok := cfg.victims[normalizeExperimentPeerID(peer.ID())]
@@ -164,7 +146,7 @@ func (cfg *downloaderExperimentConfig) targets(peer *Peer) bool {
 // a copied, offset TD and marks the peer eligible for the request hook.
 func downloaderExperimentAdvertisedTD(peer *Peer, networkID uint64, td *big.Int) *big.Int {
 	cfg := getDownloaderExperimentConfig()
-	if cfg == nil || !cfg.enabled || cfg.networkID != networkID || !cfg.targets(peer) || td == nil {
+	if cfg == nil || cfg.networkID != networkID || !cfg.targets(peer) || td == nil {
 		return td
 	}
 	advertised := new(big.Int).Add(new(big.Int).Set(td), cfg.tdOffset)
@@ -179,13 +161,13 @@ func downloaderExperimentAdvertisedTD(peer *Peer, networkID uint64, td *big.Int)
 	return advertised
 }
 
-// downloaderExperimentInterceptHeaders implements the first experiment mode:
-// decode the request normally, but intentionally send no response to an exact
-// victim peer. Returning handled=true makes the normal handler return nil and
-// leaves the victim Downloader request pending until its own timeout fires.
+// downloaderExperimentInterceptHeaders decodes the request normally, but
+// intentionally sends no response to an exact victim peer. Returning handled=true
+// makes the normal handler return nil and leaves the victim Downloader request
+// pending until its own timeout fires.
 func downloaderExperimentInterceptHeaders(peer *Peer, query *GetBlockHeadersPacket) (handled bool, err error) {
 	cfg := getDownloaderExperimentConfig()
-	if cfg == nil || !cfg.enabled || cfg.mode != downloaderExperimentSilentHeaders || !cfg.targets(peer) {
+	if cfg == nil || !cfg.targets(peer) {
 		return false, nil
 	}
 	peerID := normalizeExperimentPeerID(peer.ID())
@@ -196,12 +178,12 @@ func downloaderExperimentInterceptHeaders(peer *Peer, query *GetBlockHeadersPack
 	if requestNumber <= cfg.afterRequests {
 		return false, nil
 	}
+	if query == nil || query.GetBlockHeadersRequest == nil {
+		return false, errors.New("downloader experiment received nil header query")
+	}
 	triggerNumber, ok := cfg.reserveTrigger()
 	if !ok {
 		return false, nil
-	}
-	if query == nil || query.GetBlockHeadersRequest == nil {
-		return false, errors.New("downloader experiment received nil header query")
 	}
 	peer.Log().Warn("Downloader experiment suppressing header response",
 		"requestID", query.RequestId,
