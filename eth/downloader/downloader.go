@@ -345,7 +345,48 @@ func (d *Downloader) UnregisterPeer(id string) error {
 // LegacySync tries to sync up our local blockchain with a remote peer, both
 // adding various sanity checks and wrapping it with various log entries.
 func (d *Downloader) LegacySync(id string, head common.Hash, name string, td *big.Int, ttd *big.Int, mode SyncMode) error {
-	err := d.synchronise(id, head, td, ttd, mode, false, nil)
+	return d.legacySync(id, head, name, td, ttd, mode, nil)
+}
+
+// SyncHead holds a checked head response and the connection that supplied it.
+type SyncHead struct {
+	peer        *peerConnection
+	head, pivot *types.Header
+	mode        SyncMode
+}
+
+// HeadProbeTimeout returns the current bounded network request budget.
+func (d *Downloader) HeadProbeTimeout() time.Duration {
+	return d.peers.rates.TargetTimeout()
+}
+
+// ProbeSyncHead fetches a candidate's advertised head without starting a download.
+func (d *Downloader) ProbeSyncHead(id string, hash common.Hash, mode SyncMode, cancel <-chan struct{}) (*SyncHead, error) {
+	p := d.peers.Peer(id)
+	if p == nil {
+		return nil, errUnknownPeer
+	}
+	head, pivot, err := d.fetchHead(p, hash, mode, cancel)
+	if err != nil {
+		return nil, err
+	}
+	local := d.blockchain.CurrentBlock()
+	if mode == SnapSync {
+		local = d.blockchain.CurrentSnapBlock()
+	}
+	if head.Number.Cmp(local.Number) <= 0 && d.blockchain.GetBlockByHash(hash) != nil {
+		return nil, errLaggingPeer
+	}
+	return &SyncHead{peer: p, head: head, pivot: pivot, mode: mode}, nil
+}
+
+// SyncFromHead continues a legacy download on the connection that won the probe.
+func (d *Downloader) SyncFromHead(target *SyncHead, name string, td, ttd *big.Int) error {
+	return d.legacySync(target.peer.id, target.head.Hash(), name, td, ttd, target.mode, target)
+}
+
+func (d *Downloader) legacySync(id string, head common.Hash, name string, td, ttd *big.Int, mode SyncMode, target *SyncHead) error {
+	err := d.synchronise(id, head, td, ttd, mode, false, nil, target)
 
 	switch err {
 	case nil, errBusy, errCanceled:
@@ -371,7 +412,7 @@ func (d *Downloader) LegacySync(id string, head common.Hash, name string, td *bi
 // synchronise will select the peer and use it for synchronising. If an empty string is given
 // it will use the best peer possible and synchronize if its TD is higher than our own. If any of the
 // checks fail an error will be returned. This method is synchronous
-func (d *Downloader) synchronise(id string, hash common.Hash, td, ttd *big.Int, mode SyncMode, beaconMode bool, beaconPing chan struct{}) error {
+func (d *Downloader) synchronise(id string, hash common.Hash, td, ttd *big.Int, mode SyncMode, beaconMode bool, beaconPing chan struct{}, target *SyncHead) error {
 	// The beacon header syncer is async. It will start this synchronization and
 	// will continue doing other tasks. However, if synchronization needs to be
 	// cancelled, the syncer needs to know if we reached the startup point (and
@@ -449,14 +490,14 @@ func (d *Downloader) synchronise(id string, hash common.Hash, td, ttd *big.Int, 
 	var p *peerConnection
 	if !beaconMode { // Beacon mode doesn't need a peer to sync from
 		p = d.peers.Peer(id)
-		if p == nil {
+		if p == nil || (target != nil && p != target.peer) {
 			return errUnknownPeer
 		}
 	}
 	if beaconPing != nil {
 		close(beaconPing)
 	}
-	return d.syncWithPeer(p, hash, td, ttd, beaconMode)
+	return d.syncWithPeer(p, hash, td, ttd, beaconMode, target)
 }
 
 func (d *Downloader) getMode() SyncMode {
@@ -465,7 +506,7 @@ func (d *Downloader) getMode() SyncMode {
 
 // syncWithPeer starts a block synchronization based on the hash chain from the
 // specified peer and head hash.
-func (d *Downloader) syncWithPeer(p *peerConnection, hash common.Hash, td, ttd *big.Int, beaconMode bool) (err error) {
+func (d *Downloader) syncWithPeer(p *peerConnection, hash common.Hash, td, ttd *big.Int, beaconMode bool, target *SyncHead) (err error) {
 	d.mux.Post(StartEvent{})
 	defer func() {
 		// reset on error
@@ -488,9 +529,15 @@ func (d *Downloader) syncWithPeer(p *peerConnection, hash common.Hash, td, ttd *
 	}(time.Now())
 
 	// Look up the sync boundaries: the common ancestor and the target block
-	remoteHeader, pivot, err := d.fetchHead(p)
-	if err != nil {
-		return err
+	var remoteHeader, pivot *types.Header
+	if target != nil {
+		remoteHeader, pivot = target.head, target.pivot
+	} else {
+		latest, _ := p.peer.Head()
+		remoteHeader, pivot, err = d.fetchHead(p, latest, mode, d.cancelCh)
+		if err != nil {
+			return err
+		}
 	}
 	// If no pivot block was returned, the head is below the min full block
 	// threshold (i.e. new chain). In that case we won't really snap sync
@@ -722,17 +769,15 @@ func (d *Downloader) Terminate() {
 
 // fetchHead retrieves the head header and prior pivot block (if available) from
 // a remote peer.
-func (d *Downloader) fetchHead(p *peerConnection) (head *types.Header, pivot *types.Header, err error) {
+func (d *Downloader) fetchHead(p *peerConnection, latest common.Hash, mode SyncMode, cancel <-chan struct{}) (head *types.Header, pivot *types.Header, err error) {
 	p.log.Debug("Retrieving remote chain head")
-	mode := d.getMode()
 
 	// Request the advertised remote head block and wait for the response
-	latest, _ := p.peer.Head()
 	fetch := 1
 	if mode == SnapSync {
 		fetch = 2 // head + pivot headers
 	}
-	headers, hashes, err := d.fetchHeadersByHash(p, latest, fetch, fsMinFullBlocks-1, true)
+	headers, hashes, err := d.fetchHeadersByHash(p, latest, fetch, fsMinFullBlocks-1, true, cancel)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -743,6 +788,9 @@ func (d *Downloader) fetchHead(p *peerConnection) (head *types.Header, pivot *ty
 	// The first header needs to be the head, validate against the request. If
 	// only 1 header was returned, make sure there's no pivot or there was not
 	// one requested.
+	if len(hashes) != len(headers) || hashes[0] != latest {
+		return nil, nil, fmt.Errorf("%w: unexpected head hash", errBadPeer)
+	}
 	head = headers[0]
 	if len(headers) == 1 {
 		if mode == SnapSync && head.Number.Uint64() > uint64(fsMinFullBlocks) {

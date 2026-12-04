@@ -494,25 +494,23 @@ func (ps *peerSet) snapLen() int {
 	return ps.snapPeers
 }
 
-// peerWithHighestTD retrieves the known peer with the currently highest total
-// difficulty, but below the given PoS switchover threshold.
-func (ps *peerSet) peerWithHighestTD() *eth.Peer {
+// syncPeers snapshots the registered eth peers and finds the preferred first source.
+func (ps *peerSet) syncPeers() (map[string]*eth.Peer, *eth.Peer) {
 	ps.lock.RLock()
 	defer ps.lock.RUnlock()
-
-	var (
-		bestPeer *eth.Peer
-		bestTd   *big.Int
-	)
-	for _, p := range ps.peers {
+	peers := make(map[string]*eth.Peer, len(ps.peers))
+	var best *eth.Peer
+	var bestTD *big.Int
+	for id, p := range ps.peers {
+		peers[id] = p.Peer
 		if p.Lagging() {
 			continue
 		}
-		if _, td := p.Head(); bestPeer == nil || td.Cmp(bestTd) > 0 {
-			bestPeer, bestTd = p.Peer, td
+		if _, td := p.Head(); best == nil || td.Cmp(bestTD) > 0 {
+			best, bestTD = p.Peer, td
 		}
 	}
-	return bestPeer
+	return peers, best
 }
 
 // close disconnects all peers.

@@ -17,7 +17,10 @@
 package eth
 
 import (
+	"errors"
 	"math/big"
+	"math/rand"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -64,7 +67,47 @@ type chainSyncer struct {
 	forced      bool // true when force timer fired
 	warned      time.Time
 	peerEventCh chan struct{}
-	doneCh      chan error // non-nil when sync is running
+	round       syncRound
+	doneCh      chan []string // non-nil when sync is running
+}
+
+// A round keeps the order of untried peers across batches. Only the sync loop
+// mutates it. A canceled competitor keeps its place if the winner later stalls.
+type syncRound struct {
+	pending []string
+	failed  map[string]bool
+}
+
+func (r *syncRound) batch(connected map[string]*eth.Peer, best string) []string {
+	initial := r.failed == nil
+	if initial {
+		r.failed = make(map[string]bool)
+	}
+	queued := make(map[string]bool, len(connected))
+	r.pending = slices.DeleteFunc(r.pending, func(id string) bool {
+		if _, ok := connected[id]; !ok || r.failed[id] {
+			return true
+		}
+		queued[id] = true
+		return false
+	})
+	start := len(r.pending)
+	for id := range connected {
+		if !queued[id] && !r.failed[id] {
+			r.pending = append(r.pending, id)
+		}
+	}
+	added := r.pending[start:]
+	rand.Shuffle(len(added), func(i, j int) { added[i], added[j] = added[j], added[i] })
+	if initial {
+		if i := slices.Index(r.pending, best); i >= 0 {
+			r.pending[0], r.pending[i] = r.pending[i], r.pending[0]
+		}
+	}
+	if len(r.pending) < 2 {
+		return slices.Clone(r.pending)
+	}
+	return []string{r.pending[0], r.pending[1+rand.Intn(len(r.pending)-1)]}
 }
 
 // chainSyncOp is a scheduled sync operation.
@@ -111,14 +154,21 @@ func (cs *chainSyncer) loop() {
 	defer cs.force.Stop()
 
 	for {
-		if op := cs.nextSyncOp(); op != nil {
-			cs.startSync(op)
+		if batch := cs.nextSyncBatch(); len(batch) > 0 {
+			cs.startSync(batch)
 		}
 		select {
 		case <-cs.peerEventCh:
 			// Peer information changed, recheck.
-		case <-cs.doneCh:
+		case failed := <-cs.doneCh:
 			cs.doneCh = nil
+			if len(failed) == 0 {
+				cs.round = syncRound{}
+			} else {
+				for _, id := range failed {
+					cs.round.failed[id] = true
+				}
+			}
 			cs.force.Reset(forceSyncCycle)
 			cs.forced = false
 		case <-cs.force.C:
@@ -138,14 +188,14 @@ func (cs *chainSyncer) loop() {
 	}
 }
 
-// nextSyncOp determines whether sync is required at this time.
-func (cs *chainSyncer) nextSyncOp() *chainSyncOp {
+// nextSyncBatch picks sources only when the local chain needs to sync.
+func (cs *chainSyncer) nextSyncBatch() []*chainSyncOp {
 	if cs.doneCh != nil {
 		return nil // Sync already running
 	}
 	// Ensure we're at minimum peer count.
 	minPeers := defaultMinSyncPeers
-	if cs.forced {
+	if cs.forced || cs.round.failed != nil {
 		minPeers = 1
 	} else if minPeers > cs.handler.maxPeers {
 		minPeers = cs.handler.maxPeers
@@ -156,15 +206,15 @@ func (cs *chainSyncer) nextSyncOp() *chainSyncOp {
 	// We have enough peers, pick the one with the highest TD, but avoid going
 	// over the terminal total difficulty. Above that we expect the consensus
 	// clients to direct the chain head to sync to.
-	peer := cs.handler.peers.peerWithHighestTD()
+	peers, peer := cs.handler.peers.syncPeers()
 	if peer == nil {
 		return nil
 	}
 	mode, ourTD := cs.modeAndLocalHead()
 	op := peerToSyncOp(mode, peer)
-	peerHead, peerTD := peer.Head()
-	log.Info("[DL-ATTACK-EXP] sync_candidate", "peer", peer.ID(), "head", peerHead, "td", peerTD, "localTD", ourTD, "synced", cs.handler.acceptTxs.Load())
+	log.Info("[DL-ATTACK-EXP] sync_candidate", "peer", peer.ID(), "head", op.head, "td", op.td, "localTD", ourTD, "synced", cs.handler.acceptTxs.Load())
 	if op.td.Cmp(ourTD) <= 0 {
+		cs.round = syncRound{}
 		if !cs.handler.acceptTxs.Load() {
 			// Occurs only during a quick restart.
 			cs.handler.acceptTxs.Store(true)
@@ -199,7 +249,16 @@ func (cs *chainSyncer) nextSyncOp() *chainSyncOp {
 		}
 	}
 
-	return op
+	ids := cs.round.batch(peers, peer.ID())
+	if len(ids) == 0 && cs.forced {
+		cs.round = syncRound{}
+		ids = cs.round.batch(peers, peer.ID())
+	}
+	batch := make([]*chainSyncOp, 0, len(ids))
+	for _, id := range ids {
+		batch = append(batch, peerToSyncOp(mode, peers[id]))
+	}
+	return batch
 }
 
 func peerToSyncOp(mode downloader.SyncMode, p *eth.Peer) *chainSyncOp {
@@ -238,18 +297,73 @@ func (cs *chainSyncer) modeAndLocalHead() (downloader.SyncMode, *big.Int) {
 	return ethconfig.FullSync, td
 }
 
-// startSync launches doSync in a new goroutine.
-func (cs *chainSyncer) startSync(op *chainSyncOp) {
-	cs.doneCh = make(chan error, 1)
-	go func() { cs.doneCh <- cs.handler.doSync(op) }()
+// startSync races only the head probes. There is still one active downloader.
+func (cs *chainSyncer) startSync(batch []*chainSyncOp) {
+	done := make(chan []string, 1)
+	cs.doneCh = done
+	go func() {
+		failed, _ := cs.handler.syncBatch(batch)
+		done <- failed
+	}()
 }
 
-// doSync synchronizes the local blockchain with a remote peer.
-func (h *handler) doSync(op *chainSyncOp) error {
+func (h *handler) syncBatch(batch []*chainSyncOp) ([]string, error) {
+	type result struct {
+		op   *chainSyncOp
+		head *downloader.SyncHead
+		err  error
+	}
+	cancel := make(chan struct{})
+	results := make(chan result, len(batch))
+	// Cover dispatch and cleanup time as well as waiting for the response.
+	timer := time.NewTimer(h.downloader.HeadProbeTimeout())
+	defer timer.Stop()
+	for _, op := range batch {
+		go func() {
+			log.Debug("Probing sync head", "peer", op.peer.ID(), "head", op.head, "batchSize", len(batch))
+			head, err := h.downloader.ProbeSyncHead(op.peer.ID(), op.head, op.mode, cancel)
+			results <- result{op, head, err}
+		}()
+	}
+	var failed []string
+	for range batch {
+		select {
+		case <-timer.C:
+			close(cancel)
+			failed = failed[:0]
+			for _, op := range batch {
+				failed = append(failed, op.peer.ID())
+			}
+			return failed, errors.New("sync head probes timed out")
+		case <-h.quitSync:
+			close(cancel)
+			return failed, errors.New("sync stopped")
+		case r := <-results:
+			if r.err != nil {
+				failed = append(failed, r.op.peer.ID())
+				continue
+			}
+			close(cancel)
+			if err := h.doSync(r.op, r.head); err != nil {
+				return append(failed, r.op.peer.ID()), err
+			}
+			return nil, nil
+		}
+	}
+	close(cancel)
+	return failed, errors.New("no usable remote head in batch")
+}
+
+// doSync continues with the candidate that supplied the checked head.
+func (h *handler) doSync(op *chainSyncOp, headResponse *downloader.SyncHead) error {
 	syncStart := time.Now()
+	previous := h.chain.CurrentBlock().Hash()
 	log.Info("[DL-ATTACK-EXP] sync_start", "peer", op.peer.ID(), "mode", op.mode, "head", op.head, "td", op.td, "synced", h.acceptTxs.Load())
 	// Run the sync cycle, and disable snap sync if we're past the pivot block
-	err := h.downloader.LegacySync(op.peer.ID(), op.head, op.peer.Name(), op.td, h.chain.Config().TerminalTotalDifficulty, op.mode)
+	err := h.downloader.SyncFromHead(headResponse, op.peer.Name(), op.td, h.chain.Config().TerminalTotalDifficulty)
+	if err == nil && h.chain.CurrentBlock().Hash() == previous && h.chain.GetBlockByHash(op.head) == nil {
+		err = errors.New("sync ended without advancing the chain")
+	}
 	log.Info("[DL-ATTACK-EXP] sync_end", "peer", op.peer.ID(), "elapsed", time.Since(syncStart), "err", err, "synced", h.acceptTxs.Load())
 	if err != nil {
 		return err
