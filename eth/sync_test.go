@@ -52,14 +52,14 @@ func TestShouldRandomizeSyncPeer(t *testing.T) {
 }
 
 func TestPeerForSync(t *testing.T) {
-	handler := newTestHandler(ethconfig.FullSync)
+	handler := newTestHandler()
 	defer handler.close()
 
 	// Exchange status over an in-memory pipe to initialize both peers' advertised TD.
 	outRW, inRW := p2p.MsgPipe()
 	defer outRW.Close()
-	out := eth.NewPeer(eth.ETH68, p2p.NewPeer(enode.ID{1}, "out", nil), outRW, nil, nil)
-	in := eth.NewPeer(eth.ETH68, p2p.NewInboundPeer(enode.ID{2}, "in", nil), inRW, nil, nil)
+	out := eth.NewPeer(eth.ETH68, p2p.NewPeer(enode.ID{1}, "out", nil), outRW, nil)
+	in := eth.NewPeer(eth.ETH68, p2p.NewInboundPeer(enode.ID{2}, "in", nil), inRW, nil)
 	defer out.Close()
 	defer in.Close()
 	done := make(chan error, 1)
