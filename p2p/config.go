@@ -20,6 +20,7 @@ import (
 	"crypto/ecdsa"
 	"encoding"
 	"fmt"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/mclock"
@@ -52,6 +53,10 @@ type Config struct {
 	// Example: a DialRatio of 2 allows 1/2 of connections to be dialed.
 	// Setting DialRatio to zero defaults it to 3.
 	DialRatio int `toml:",omitempty"`
+
+	// DialHistoryExpiration overrides the delay before retrying a failed dial.
+	// Zero uses the default delay.
+	DialHistoryExpiration time.Duration `toml:",omitempty"`
 
 	// NoDiscovery can be used to disable the peer discovery mechanism.
 	// Disabling is useful for protocol debugging (manual topology).

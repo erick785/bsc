@@ -4,6 +4,7 @@ package p2p
 
 import (
 	"crypto/ecdsa"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/log"
@@ -19,9 +20,10 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	type Config struct {
 		PrivateKey                *ecdsa.PrivateKey `toml:"-"`
 		MaxPeers                  int
-		MaxPeersPerIP             int `toml:",omitempty"`
-		MaxPendingPeers           int `toml:",omitempty"`
-		DialRatio                 int `toml:",omitempty"`
+		MaxPeersPerIP             int           `toml:",omitempty"`
+		MaxPendingPeers           int           `toml:",omitempty"`
+		DialRatio                 int           `toml:",omitempty"`
+		DialHistoryExpiration     time.Duration `toml:",omitempty"`
 		NoDiscovery               bool
 		DiscoveryV4               bool   `toml:",omitempty"`
 		DiscoveryV5               bool   `toml:",omitempty"`
@@ -52,6 +54,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.MaxPeersPerIP = c.MaxPeersPerIP
 	enc.MaxPendingPeers = c.MaxPendingPeers
 	enc.DialRatio = c.DialRatio
+	enc.DialHistoryExpiration = c.DialHistoryExpiration
 	enc.NoDiscovery = c.NoDiscovery
 	enc.DiscoveryV4 = c.DiscoveryV4
 	enc.DiscoveryV5 = c.DiscoveryV5
@@ -83,9 +86,10 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	type Config struct {
 		PrivateKey                *ecdsa.PrivateKey `toml:"-"`
 		MaxPeers                  *int
-		MaxPeersPerIP             *int `toml:",omitempty"`
-		MaxPendingPeers           *int `toml:",omitempty"`
-		DialRatio                 *int `toml:",omitempty"`
+		MaxPeersPerIP             *int           `toml:",omitempty"`
+		MaxPendingPeers           *int           `toml:",omitempty"`
+		DialRatio                 *int           `toml:",omitempty"`
+		DialHistoryExpiration     *time.Duration `toml:",omitempty"`
 		NoDiscovery               *bool
 		DiscoveryV4               *bool   `toml:",omitempty"`
 		DiscoveryV5               *bool   `toml:",omitempty"`
@@ -128,6 +132,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.DialRatio != nil {
 		c.DialRatio = *dec.DialRatio
+	}
+	if dec.DialHistoryExpiration != nil {
+		c.DialHistoryExpiration = *dec.DialHistoryExpiration
 	}
 	if dec.NoDiscovery != nil {
 		c.NoDiscovery = *dec.NoDiscovery

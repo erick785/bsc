@@ -131,15 +131,16 @@ type dialScheduler struct {
 type dialSetupFunc func(net.Conn, connFlag, *enode.Node) error
 
 type dialConfig struct {
-	self           enode.ID         // our own ID
-	maxDialPeers   int              // maximum number of dialed peers
-	maxActiveDials int              // maximum number of active dials
-	netRestrict    *netutil.Netlist // IP netrestrict list, disabled if nil
-	resolver       nodeResolver
-	dialer         NodeDialer
-	log            log.Logger
-	clock          mclock.Clock
-	rand           *mrand.Rand
+	self                  enode.ID         // our own ID
+	maxDialPeers          int              // maximum number of dialed peers
+	maxActiveDials        int              // maximum number of active dials
+	netRestrict           *netutil.Netlist // IP netrestrict list, disabled if nil
+	resolver              nodeResolver
+	dialer                NodeDialer
+	log                   log.Logger
+	clock                 mclock.Clock
+	dialHistoryExpiration time.Duration
+	rand                  *mrand.Rand
 }
 
 func (cfg dialConfig) withDefaults() dialConfig {
@@ -163,6 +164,9 @@ func (cfg dialConfig) withDefaults() dialConfig {
 
 func newDialScheduler(config dialConfig, it enode.Iterator, setupFunc dialSetupFunc) *dialScheduler {
 	cfg := config.withDefaults()
+	if cfg.dialHistoryExpiration == 0 {
+		cfg.dialHistoryExpiration = dialHistoryExpiration
+	}
 	d := &dialScheduler{
 		dialConfig:    cfg,
 		historyTimer:  mclock.NewAlarm(cfg.clock),
@@ -507,7 +511,7 @@ func (d *dialScheduler) startDial(task *dialTask) {
 	node := task.dest()
 	d.log.Trace("Starting p2p dial", "id", node.ID(), "endpoint", nodeEndpointForLog(node), "flag", task.flags)
 	hkey := string(node.ID().Bytes())
-	d.history.add(hkey, d.clock.Now().Add(dialHistoryExpiration))
+	d.history.add(hkey, d.clock.Now().Add(d.dialHistoryExpiration))
 	d.dialing[node.ID()] = task
 	gopool.Submit(func() {
 		task.run(d)
